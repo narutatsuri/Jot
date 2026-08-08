@@ -151,14 +151,11 @@ struct StickyView: View {
                     Button("") { colour = c; persist() }
                         .keyboardShortcut(KeyEquivalent(Character("\(i + 1)")), modifiers: .command)
                 }
-                // Emphasis writes markdown into the text rather than attaching
-                // formatting to the note: the file stays greppable and every
-                // note keeps the same look.
-                Button("") { editor.wrap("**") }.keyboardShortcut("b", modifiers: .command)
-                Button("") { editor.wrap("*") }.keyboardShortcut("i", modifiers: .command)
-                Button("") { editor.wrap("==") }.keyboardShortcut("h", modifiers: [.command, .shift])
-                Button("") { editor.wrap("`") }.keyboardShortcut("e", modifiers: .command)
-                Button("") { editor.wrap("~~") }.keyboardShortcut("x", modifiers: [.command, .shift])
+                // Emphasis (⌘B, ⌘I, ⌘⇧H, ⌘E, ⌘⇧X, ⌘⇧M) lives in the main menu
+                // instead, targeting the text view through the responder chain.
+                // Two handlers for one key equivalent would wrap the selection
+                // twice, and the menu is the one place the shortcuts are also
+                // discoverable.
             }
             .opacity(0)
         }

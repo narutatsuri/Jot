@@ -9,6 +9,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         Store.shared.bootstrap()
         installStatusItem()
+        MainMenu.install(target: self)
+
+        // Same checks as --selftest, but here: real app, real .accessory
+        // policy, no menu bar, launched the way it is normally launched.
+        if ProcessInfo.processInfo.environment["JOT_KEYTEST"] == "1" {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                KeyTest.run(nonactivating: false) { bare in
+                KeyTest.runInRealNote { real in
+                    let results = bare + real
+                    let lines = results.map {
+                        "\($0.ok ? "PASS" : "FAIL")  \($0.label)"
+                            + ($0.ok || $0.detail.isEmpty ? "" : " — \($0.detail)")
+                    }
+                    let report = lines.joined(separator: "\n")
+                        + "\n\(results.filter { !$0.ok }.count) FAILURE(S)\n"
+                    let out = ProcessInfo.processInfo.environment["JOT_KEYTEST_OUT"]
+                        ?? NSTemporaryDirectory() + "jot-keytest.txt"
+                    try? report.write(toFile: out, atomically: true, encoding: .utf8)
+                    NSApp.terminate(nil)
+                }
+                }
+            }
+        }
         installHotKeys()
 
         // A note made from the terminal should appear, not wait for a relaunch.
@@ -156,9 +179,20 @@ extension AppDelegate: NSMenuDelegate {
         folder.target = self
         menu.addItem(folder)
 
-        let hint = NSMenuItem(title: "⌃⌥Space  new · ⌃⌥S  show/hide", action: nil, keyEquivalent: "")
-        hint.isEnabled = false
-        menu.addItem(hint)
+        // No menu bar to read them off — this app is LSUIElement — so the
+        // shortcuts are listed here or they are not discoverable at all.
+        for line in ["⌃⌥Space  new · ⌃⌥S  show/hide",
+                     "⌘B bold · ⌘I italic · ⌘E code",
+                     "⌘⇧H highlight · ⌘⇧X strike · ⌘⇧M maths",
+                     "⌘R render · ⌘1–6 colour · ⌘⌫ delete"] {
+            let hint = NSMenuItem(title: line, action: nil, keyEquivalent: "")
+            hint.isEnabled = false
+            hint.attributedTitle = NSAttributedString(string: line, attributes: [
+                .font: NSFont.menuFont(ofSize: 11),
+                .foregroundColor: NSColor.secondaryLabelColor,
+            ])
+            menu.addItem(hint)
+        }
 
         let quit = NSMenuItem(title: "Quit Jot", action: #selector(menuQuit), keyEquivalent: "q")
         quit.target = self
@@ -178,16 +212,16 @@ extension AppDelegate: NSMenuDelegate {
         return image
     }
 
-    @objc private func menuNew() { newSticky() }
-    @objc private func menuToggle() { toggleAll() }
-    @objc private func menuOpen(_ sender: NSMenuItem) {
+    @objc func menuNew() { newSticky() }
+    @objc func menuToggle() { toggleAll() }
+    @objc func menuOpen(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String else { return }
         StickyWindow.show(id)
     }
-    @objc private func menuFolder() {
+    @objc func menuFolder() {
         NSWorkspace.shared.open(Store.root)
     }
-    @objc private func menuQuit() {
+    @objc func menuQuit() {
         Store.shared.flushAll()
         NSApp.terminate(nil)
     }

@@ -79,14 +79,23 @@ struct Sticky: Identifiable, Equatable {
         return "Empty sticky"
     }
 
+    /// Counts stickies made in this process, so two made in the same second
+    /// cannot collide however unlucky the random half is.
+    private static var sequence: UInt8 = 0
+
     static func newID() -> String {
-        // Sortable by creation and unique without a counter, which matters
-        // because two stickies can be made in the same second by holding the
-        // hotkey down.
+        // Sortable by creation, and unique on both axes it can collide along.
+        // Random alone was not enough: 16 bits of it is a 1-in-4 chance of a
+        // repeat across 200 stickies in the same second, by the birthday bound,
+        // and a repeat means one note silently overwrites another. The counter
+        // rules out collisions within a process; the random half rules them out
+        // between processes, since the CLI and the app both make stickies.
         let f = DateFormatter()
         f.dateFormat = "yyyyMMdd-HHmmss"
         f.timeZone = .current
-        return "\(f.string(from: Date()))-\(UInt32.random(in: 0x1000...0xFFFF))"
+        sequence &+= 1
+        return String(format: "%@-%02x%04x", f.string(from: Date()),
+                      Int(sequence), Int(UInt16.random(in: 0...0xFFFF)))
     }
 }
 
