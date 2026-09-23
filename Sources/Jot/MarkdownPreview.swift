@@ -42,6 +42,43 @@ struct MarkdownPreview: NSViewRepresentable {
         context.coordinator.flush(into: view)
     }
 
+    /// Markdown made safe for its own lists before it is rendered.
+    ///
+    /// A picture dropped into a bulleted note lands on a line of its own at
+    /// column 0 — sometimes with the tail of the sentence it split pushed onto
+    /// the next line. To markdown a column-0 paragraph *ends* the list, and
+    /// the tab-indented bullet after it then reads as an indented code block:
+    /// a whole "Corollaries" sub-list once rendered as monospace. So an
+    /// image-only line, and the run of non-blank lines right after it, are
+    /// indented to the content column of the list item above — a paragraph
+    /// inside that item, and the list carries on. The file is not touched;
+    /// only what the renderer is handed.
+    static func prepared(_ markdown: String) -> String {
+        let item = try! NSRegularExpression(pattern: #"^(\s*)([-*+]|\d+\.)(\s+)"#)
+        let imageOnly = try! NSRegularExpression(pattern: #"^!\[[^\]\n]*\]\([^)\n]+\)\s*$"#)
+        var column: Int? = nil
+        var carrying = false
+        return markdown.components(separatedBy: "\n").map { line -> String in
+            let expanded = line.replacingOccurrences(of: "\t", with: "    ")
+            let full = NSRange(location: 0, length: (expanded as NSString).length)
+            if let m = item.firstMatch(in: expanded, range: full) {
+                column = m.range(at: 1).length + m.range(at: 2).length + m.range(at: 3).length
+                carrying = false
+                return line
+            }
+            if line.trimmingCharacters(in: .whitespaces).isEmpty { carrying = false; return line }
+            let lineRange = NSRange(location: 0, length: (line as NSString).length)
+            let indented = line.first.map { $0 == " " || $0 == "\t" } ?? false
+            if let column, imageOnly.firstMatch(in: line, range: lineRange) != nil {
+                carrying = true
+                return String(repeating: " ", count: column) + line
+            }
+            if carrying, !indented, let column { return String(repeating: " ", count: column) + line }
+            if !indented { column = nil; carrying = false }
+            return line
+        }.joined(separator: "\n")
+    }
+
     /// The same colours the editor uses, in CSS. Handed over rather than left
     /// to a media query: this page sits on the sticky's paper, so it has to
     /// follow the app's theme and not the system's.
@@ -90,7 +127,7 @@ struct MarkdownPreview: NSViewRepresentable {
         /// Held until the page has loaded, otherwise the first keystrokes are lost.
         func flush(into webView: WKWebView) {
             guard ready else { self.view = webView; return }
-            let data = (try? JSONSerialization.data(withJSONObject: [pending])) ?? Data()
+            let data = (try? JSONSerialization.data(withJSONObject: [MarkdownPreview.prepared(pending)])) ?? Data()
             let json = String(data: data, encoding: .utf8) ?? "[\"\"]"
             // The palette goes first, or the note is briefly drawn in the
             // stylesheet's defaults — a white flash on dark paper.
