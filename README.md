@@ -30,6 +30,9 @@ container the notes are trapped inside.
     ⌘L               mark important — never delete: the trash button goes away
                      and ⌘⌫ does nothing until the lock is toggled off
     ⌃⌫               delete the previous word
+    double-click     on a typeset equation: edit its TeX in place (also ⌘⇧M
+                     with the caret on it). Return or clicking away keeps the
+                     edit, Esc discards it, emptying it removes the equation
     # / ## / ###     retyped at the front of a heading (with the space):
                      sets its level to what you typed — down as well as up
     ⌫ at line start  on a heading: back to plain text (then merges as usual)

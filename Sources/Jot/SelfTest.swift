@@ -396,6 +396,37 @@ enum SelfTest {
         }
         Attributed.imageResolver = { NSImage(contentsOfFile: $0) }
 
+        // --- pictures in lists, on the way to the renderer
+        //
+        // Each expected string below was fed to the real marked.js under
+        // Node: rendered as written, "c" comes out inside <pre><code>;
+        // rendered as prepared, it is a list item again.
+        check("an image dropped at column 0 in a tabbed list is indented into its item",
+              MarkdownPreview.prepared("- a\n\n\t- b\n![x](y.png)\n\n\t- c\n\t\t- d\n")
+                  == "- a\n\n\t- b\n      ![x](y.png)\n\n\t- c\n\t\t- d\n",
+              "the content column of a tab-indented bullet is 6")
+        check("and the sentence tail the drop pushed under it comes along",
+              MarkdownPreview.prepared("\t- weaker:\n![t](p.png)\n23% overall.\n\n\t- Corollaries\n")
+                  == "\t- weaker:\n      ![t](p.png)\n      23% overall.\n\n\t- Corollaries\n",
+              "a column-0 fragment after the image ended the list just the same")
+        check("prose outside any list is left exactly alone",
+              MarkdownPreview.prepared("text\n\n![x](y.png)\nmore\n") == "text\n\n![x](y.png)\nmore\n")
+        check("a real column-0 paragraph still ends a list",
+              MarkdownPreview.prepared("- a\n\nAfter.\n![x](y.png)\n") == "- a\n\nAfter.\n![x](y.png)\n")
+
+        // What a drop writes, driven through the real text view.
+        let dropTarget = JotTextView(frame: NSRect(x: 0, y: 0, width: 300, height: 100))
+        dropTarget.string = "- a\n\t- With weaker: 23% overall.\n\t- c\n"
+        dropTarget.insertImageLinks(["![t](p.png)"], at: ("- a\n\t- With weaker: " as NSString).length)
+        check("a drop lands on its own line, one tab past its bullet, tail on the next",
+              dropTarget.string == "- a\n\t- With weaker:\n\t\t![t](p.png)\n\t\t23% overall.\n\t- c\n",
+              "got \(dropTarget.string.replacingOccurrences(of: "\t", with: "→").replacingOccurrences(of: "\n", with: "⏎"))")
+        dropTarget.string = "plain line\n"
+        dropTarget.insertImageLinks(["![t](p.png)"], at: 0)
+        check("a drop at the start of a plain line takes a line of its own, unindented",
+              dropTarget.string == "![t](p.png)\nplain line\n",
+              "got \(dropTarget.string.replacingOccurrences(of: "\n", with: "⏎"))")
+
         // --- what counts as changing a note
         //
         // The menu sorts by `updated`, and saves happen for things that are not
@@ -565,6 +596,84 @@ enum SelfTest {
                 typeView.deleteBackward(nil)
                 return out == "# Title" }(),
               "un-title and re-title must be a round trip, not a one-way door")
+
+        // --- pasting next to an equation
+        //
+        // The reported bug: an equation pasted right after an equation came
+        // out repeated dozens of times. A private pasteboard, so the test
+        // never touches the real clipboard.
+        let pasteBoard = NSPasteboard(name: NSPasteboard.Name("jot.selftest.\(getpid())"))
+        pasteBoard.clearContents()
+        let pastedTeX = "$Behavior(\\text{reward-seeker})$"
+        pasteBoard.setString(pastedTeX, forType: .string)
+        typeView.string = ""
+        for ch in "see $a$" { typeView.insertText(String(ch), replacementRange: typeView.selectedRange()) }
+        check("the setup equation collapsed to one character", typeView.string.count == 5,
+              "got \(typeView.string.count) characters")
+        typeView.pastePlain(from: pasteBoard)
+        let afterPaste = Attributed.markdown(from: typeView.textStorage!)
+        check("an equation pasted after an equation appears once, not once per character",
+              afterPaste == "see $a$" + pastedTeX,
+              "got \(afterPaste.count) characters: \(afterPaste.prefix(90))…")
+        pasteBoard.setString("plain words", forType: .string)
+        typeView.setSelectedRange(NSRange(location: 5, length: 0))
+        typeView.pastePlain(from: pasteBoard)
+        check("plain text pasted after an equation stays plain text",
+              Attributed.markdown(from: typeView.textStorage!) == "see $a$plain words" + pastedTeX,
+              "got \(Attributed.markdown(from: typeView.textStorage!).prefix(90))")
+        // The serialiser's own guard: a tag that has strayed onto ordinary
+        // characters must not turn each of them into a copy of the equation.
+        let strayed = NSMutableAttributedString(string: "abc")
+        strayed.addAttribute(Attributed.mathKey, value: MathSpec(tex: "x", display: false),
+                             range: NSRange(location: 0, length: 3))
+        check("an equation tag on ordinary text is not written out as equations",
+              Attributed.markdown(from: strayed) == "abc",
+              "got \(Attributed.markdown(from: strayed))")
+        // --- copying gives the source, not the picture
+        typeView.string = ""
+        for ch in "# Bound **is** $n \\log n$ ok" { typeView.insertText(String(ch), replacementRange: typeView.selectedRange()) }
+        let copyShown = typeView.string as NSString
+        typeView.setSelectedRange(NSRange(location: 0, length: copyShown.length))
+        typeView.copySelection(to: pasteBoard)
+        check("copying a whole line gives its markdown, equation as TeX",
+              pasteBoard.string(forType: .string) == "# Bound **is** $n \\log n$ ok",
+              "got \(pasteBoard.string(forType: .string) ?? "nil")")
+        let eq = copyShown.range(of: "\u{FFFC}")
+        typeView.setSelectedRange(NSRange(location: eq.location - 3, length: 6))
+        typeView.copySelection(to: pasteBoard)
+        check("copying part of a heading leaves the heading marker behind",
+              pasteBoard.string(forType: .string) == "**is** $n \\log n$ o",
+              "got \(pasteBoard.string(forType: .string) ?? "nil")")
+        typeView.setSelectedRange(eq)
+        typeView.copySelection(to: pasteBoard)
+        check("copying just an equation gives $…$",
+              pasteBoard.string(forType: .string) == "$n \\log n$")
+        typeView.setSelectedRange(NSRange(location: copyShown.length, length: 0))
+        typeView.pastePlain(from: pasteBoard)
+        check("and pasting it back makes an equation again",
+              Attributed.markdown(from: typeView.textStorage!) == "# Bound **is** $n \\log n$ ok$n \\log n$",
+              "got \(Attributed.markdown(from: typeView.textStorage!))")
+        pasteBoard.releaseGlobally()
+
+        // --- editing an equation that is already typeset
+        typeView.string = ""
+        for ch in "see ==$a$== now" { typeView.insertText(String(ch), replacementRange: typeView.selectedRange()) }
+        check("a typeset equation can be found", typeView.equation(at: 4)?.tex == "a",
+              "buffer is \(typeView.string.count) characters")
+        typeView.setSelectedRange(NSRange(location: 5, length: 0))
+        check("the caret just after an equation is touching it", typeView.equationIndexAtCaret() == 4)
+        typeView.setSelectedRange(NSRange(location: 2, length: 0))
+        check("a caret in ordinary text is not", typeView.equationIndexAtCaret() == nil)
+        check("its TeX can be replaced in place, emphasis kept",
+              typeView.replaceEquation(at: 4, with: "b^2 + c")
+              && Attributed.markdown(from: typeView.textStorage!) == "see ==$b^2 + c$== now",
+              "got \(Attributed.markdown(from: typeView.textStorage!))")
+        check("ordinary text is not an equation to edit", !typeView.replaceEquation(at: 1, with: "x"))
+        check("a dollar sign in the new TeX is refused", !typeView.replaceEquation(at: 4, with: "a$b"))
+        check("emptying the TeX removes the equation",
+              typeView.replaceEquation(at: 4, with: "  ")
+              && Attributed.markdown(from: typeView.textStorage!) == "see  now",
+              "got \(Attributed.markdown(from: typeView.textStorage!))")
 
         // --- ⌃⌫
         //

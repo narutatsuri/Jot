@@ -421,11 +421,18 @@ enum Attributed {
         func link(_ at: Int) -> String? {
             attributed.attribute(linkKey, at: at, effectiveRange: nil) as? String
         }
+        // An equation or a picture is exactly one attachment character. The
+        // tag alone is not believed: attributes leak onto neighbouring text
+        // (a paste inherits them), and a tag on an ordinary letter must not
+        // turn that letter into a copy of the equation in the file.
+        func isAttachment(_ at: Int) -> Bool { ns.character(at: at) == 0xFFFC }
         func math(_ at: Int) -> MathSpec? {
-            attributed.attribute(mathKey, at: at, effectiveRange: nil) as? MathSpec
+            guard isAttachment(at) else { return nil }
+            return attributed.attribute(mathKey, at: at, effectiveRange: nil) as? MathSpec
         }
         func image(_ at: Int) -> ImageSpec? {
-            attributed.attribute(imageKey, at: at, effectiveRange: nil) as? ImageSpec
+            guard isAttachment(at) else { return nil }
+            return attributed.attribute(imageKey, at: at, effectiveRange: nil) as? ImageSpec
         }
 
         // Markers are opened and closed as the style *changes*, rather than

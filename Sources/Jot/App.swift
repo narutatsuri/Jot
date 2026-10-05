@@ -236,7 +236,8 @@ extension AppDelegate: NSMenuDelegate {
                      "⌘B bold · ⌘I italic · ⌘E code",
                      "⌘⇧H highlight · ⌘⇧X strike · ⌘⇧M maths",
                      "⌘R render · ⌘1–6 colour · ⌘⇧D dark · ⌘⌫ delete · ⌘L never-delete",
-                     "⌃⌫ delete word · retype #s + space to set a heading's level"] {
+                     "⌃⌫ delete word · retype #s + space to set a heading's level",
+                     "double-click an equation (or ⌘⇧M on it) to edit it"] {
             let hint = NSMenuItem(title: line, action: nil, keyEquivalent: "")
             hint.isEnabled = false
             hint.attributedTitle = NSAttributedString(string: line, attributes: [

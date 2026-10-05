@@ -41,7 +41,50 @@ final class JotTextView: NSTextView {
 
     /// Everything here is plain text. A paste that carried fonts and colours in
     /// from a web page would be the exact thing this app exists to avoid.
-    override func paste(_ sender: Any?) { pasteAsPlainText(sender) }
+    override func paste(_ sender: Any?) { pastePlain(from: .general) }
+    override func pasteAsPlainText(_ sender: Any?) { pastePlain(from: .general) }
+
+    override func copy(_ sender: Any?) { copySelection(to: .general) }
+
+    override func cut(_ sender: Any?) {
+        let selection = selectedRange()
+        guard selection.length > 0, copySelection(to: .general) else { return }
+        insertText("", replacementRange: selection)
+    }
+
+    /// Copies the selection as the markdown it stands for — what the file
+    /// holds, not what the screen shows. A typeset equation is one picture
+    /// character on screen, and copying that pasted as a blank elsewhere;
+    /// as markdown it is `$a$`, emphasis keeps its markers, and pasting back
+    /// into a note rebuilds exactly what was copied.
+    @discardableResult
+    func copySelection(to pasteboard: NSPasteboard) -> Bool {
+        guard let storage = textStorage else { return false }
+        let selection = selectedRange()
+        guard selection.length > 0 else { return false }
+        var text = Attributed.markdown(from: storage.attributedSubstring(from: selection))
+        // A selection that starts partway through a heading is a few words,
+        // not a heading: the line's `#` marker belongs to the whole line.
+        let ns = storage.string as NSString
+        if selection.location != ns.paragraphRange(for: NSRange(location: selection.location, length: 0)).location,
+           let marker = text.range(of: "^#{1,6} ", options: .regularExpression) {
+            text.removeSubrange(marker)
+        }
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+        return true
+    }
+
+    /// The pasteboard's text, inserted the way typing is — with the typing
+    /// attributes. AppKit's own plain paste gives the new text the attributes
+    /// of the character before it, and when that character is an equation
+    /// those include the equation's tag: every pasted character was then
+    /// written to the file as another copy of the neighbouring equation, so
+    /// pasting thirty characters after `$a$` produced `$a$` thirty times.
+    func pastePlain(from pasteboard: NSPasteboard) {
+        guard let text = pasteboard.string(forType: .string), !text.isEmpty else { return }
+        insertText(text, replacementRange: selectedRange())
+    }
 
     /// The image files on a drag, if any.
     private func imageFiles(on sender: NSDraggingInfo) -> [URL] {
@@ -74,10 +117,42 @@ final class JotTextView: NSTextView {
         let links = files.compactMap(handler)
         guard !links.isEmpty else { return false }
         let point = convert(sender.draggingLocation, from: nil)
-        let index = characterIndexForInsertion(at: point)
-        setSelectedRange(NSRange(location: index, length: 0))
-        insertText(links.joined(separator: "\n"), replacementRange: selectedRange())
+        insertImageLinks(links, at: characterIndexForInsertion(at: point))
         return true
+    }
+
+    /// Puts the links on lines of their own at the drop point, indented like
+    /// the line they land in — one tab further when that line is a list item,
+    /// so the picture is a paragraph inside the item and the list carries on
+    /// past it. Whatever text follows the drop point goes to its own line with
+    /// the same indent. A picture dropped at column 0 into a tabbed list used
+    /// to end the list and turn the next bullets into a code block.
+    func insertImageLinks(_ links: [String], at index: Int) {
+        let ns = string as NSString
+        let at = min(max(0, index), ns.length)
+        let paragraph = ns.paragraphRange(for: NSRange(location: at, length: 0))
+        let line = ns.substring(with: paragraph)
+        let leading = line.prefix { $0 == "\t" || $0 == " " }
+        let rest = line.dropFirst(leading.count)
+        let isItem = rest.range(of: #"^([-*+]|\d+\.)[ \t]"#, options: .regularExpression) != nil
+        let indent = String(leading) + (isItem ? "\t" : "")
+        let atLineStart = at == paragraph.location
+        // The head keeps everything before the drop point minus trailing
+        // spaces; the tail is the rest of the line minus its newline.
+        var headEnd = at
+        while headEnd > paragraph.location,
+              " \t".contains(ns.substring(with: NSRange(location: headEnd - 1, length: 1))) { headEnd -= 1 }
+        var contentEnd = NSMaxRange(paragraph)
+        while contentEnd > at,
+              "\n\r".contains(ns.substring(with: NSRange(location: contentEnd - 1, length: 1))) { contentEnd -= 1 }
+        let tail = ns.substring(with: NSRange(location: at, length: max(0, contentEnd - at)))
+            .trimmingCharacters(in: .whitespaces)
+        var text = links.map { indent + $0 }.joined(separator: "\n")
+        if !atLineStart { text = "\n" + text }
+        if !tail.isEmpty { text += "\n" + indent + tail } else if atLineStart { text += "\n" }
+        let replaceStart = atLineStart ? at : headEnd
+        setSelectedRange(NSRange(location: replaceStart, length: max(0, contentEnd - replaceStart)))
+        insertText(text, replacementRange: selectedRange())
     }
 
     /// ⌫ at the very start of a heading line removes the title.
@@ -103,6 +178,99 @@ final class JotTextView: NSTextView {
             }
         }
         super.deleteBackward(sender)
+    }
+
+    // MARK: - Editing an equation that has already been typeset
+
+    /// The equation at a character index, if that character is one.
+    func equation(at index: Int) -> MathSpec? {
+        guard let storage = textStorage, index >= 0, index < storage.length,
+              (storage.string as NSString).character(at: index) == 0xFFFC else { return nil }
+        return storage.attribute(Attributed.mathKey, at: index, effectiveRange: nil) as? MathSpec
+    }
+
+    /// The equation the caret is touching: the one selected, else the one
+    /// just before the caret, else the one just after it.
+    func equationIndexAtCaret() -> Int? {
+        let selection = selectedRange()
+        if selection.length == 1 { return equation(at: selection.location) != nil ? selection.location : nil }
+        guard selection.length == 0 else { return nil }
+        if equation(at: selection.location - 1) != nil { return selection.location - 1 }
+        if equation(at: selection.location) != nil { return selection.location }
+        return nil
+    }
+
+    /// The equation under a point in the view, if the point is on its picture.
+    func equationIndex(at point: NSPoint) -> Int? {
+        guard let layout = layoutManager, let container = textContainer else { return nil }
+        let origin = textContainerOrigin
+        let inContainer = NSPoint(x: point.x - origin.x, y: point.y - origin.y)
+        let glyph = layout.glyphIndex(for: inContainer, in: container)
+        let rect = layout.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container)
+        guard rect.contains(inContainer) else { return nil }
+        let index = layout.characterIndexForGlyph(at: glyph)
+        return equation(at: index) != nil ? index : nil
+    }
+
+    /// Swaps the equation at `index` for new TeX, keeping whether it is inline
+    /// or display and whatever emphasis wraps it. Empty TeX removes it.
+    /// Goes through shouldChangeText/didChangeText, so undo, the binding and
+    /// the file all see one ordinary edit.
+    @discardableResult
+    func replaceEquation(at index: Int, with tex: String) -> Bool {
+        guard let storage = textStorage, let old = equation(at: index) else { return false }
+        let trimmed = tex.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed != old.tex, !trimmed.contains("$") else { return false }
+        let range = NSRange(location: index, length: 1)
+        let style = InlineStyle(rawValue:
+            storage.attribute(Attributed.styleKey, at: index, effectiveRange: nil) as? Int ?? 0)
+        let run: NSAttributedString = trimmed.isEmpty
+            ? NSAttributedString()
+            : Attributed.mathRun(MathSpec(tex: trimmed, display: old.display),
+                                 style: style, ink: ink, paper: paper)
+        guard shouldChangeText(in: range, replacementString: run.string) else { return false }
+        storage.replaceCharacters(in: range, with: run)
+        didChangeText()
+        setSelectedRange(NSRange(location: index + run.length, length: 0))
+        return true
+    }
+
+    private var equationPopover: NSPopover?
+
+    /// Opens a small field holding the equation's TeX, anchored to it.
+    /// Return or clicking away keeps the edit; Esc throws it away.
+    func editEquation(at index: Int) {
+        guard let spec = equation(at: index), let layout = layoutManager,
+              let container = textContainer else { return }
+        equationPopover?.close()
+        let glyph = layout.glyphIndexForCharacter(at: index)
+        var rect = layout.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container)
+        rect.origin.x += textContainerOrigin.x
+        rect.origin.y += textContainerOrigin.y
+        let editor = EquationEditor(tex: spec.tex) { [weak self] newTeX in
+            guard let self, self.equation(at: index) == spec else { return }
+            self.replaceEquation(at: index, with: newTeX)
+            self.window?.makeFirstResponder(self)
+        }
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.contentViewController = editor
+        popover.delegate = editor
+        editor.popover = popover
+        equationPopover = popover
+        popover.show(relativeTo: rect, of: self, preferredEdge: .maxY)
+    }
+
+    /// Double-clicking an equation opens it for editing. Once `$a$` has been
+    /// typeset there is no source left on screen to put a caret in, and the
+    /// only way to change it was to delete it and type it again.
+    override func mouseDown(with event: NSEvent) {
+        if event.clickCount == 2,
+           let index = equationIndex(at: convert(event.locationInWindow, from: nil)) {
+            editEquation(at: index)
+            return
+        }
+        super.mouseDown(with: event)
     }
 
     /// ⌃⌫ deletes the previous word.
@@ -454,21 +622,25 @@ struct MarkdownEditor: NSViewRepresentable {
             guard let view, let storage = view.textStorage else { return }
             let full = NSRange(location: 0, length: storage.length)
             var touched = false
-            storage.enumerateAttribute(Attributed.mathKey, in: full) { value, range, _ in
+            // Character by character, not by attribute run: two identical
+            // equations side by side are one run, and only the first of them
+            // was ever filled in.
+            for index in 0..<storage.length {
                 // The style has to come along: a highlighted equation is drawn
                 // against the highlight, because the image would otherwise paint
                 // over it (see Attributed.mathPaper).
                 let style = InlineStyle(rawValue: storage.attribute(
-                    Attributed.styleKey, at: range.location, effectiveRange: nil) as? Int ?? 0)
-                guard let spec = value as? MathSpec,
-                      let attachment = storage.attribute(.attachment, at: range.location,
+                    Attributed.styleKey, at: index, effectiveRange: nil) as? Int ?? 0)
+                guard let spec = storage.attribute(Attributed.mathKey, at: index,
+                                                   effectiveRange: nil) as? MathSpec,
+                      let attachment = storage.attribute(.attachment, at: index,
                                                          effectiveRange: nil) as? MathAttachment,
                       !attachment.isTypeset,
                       let rendered = MathRenderer.shared.rendering(
                         tex: spec.tex, display: spec.display, size: Attributed.baseSize,
                         ink: parent.ink,
                         paper: Attributed.mathPaper(style: style, paper: parent.paper))
-                else { return }
+                else { continue }
                 Attributed.apply(rendered, to: attachment, spec: spec, ink: parent.ink)
                 touched = true
             }
@@ -476,6 +648,60 @@ struct MarkdownEditor: NSViewRepresentable {
             view.layoutManager?.invalidateLayout(forCharacterRange: full, actualCharacterRange: nil)
             view.layoutManager?.invalidateDisplay(forCharacterRange: full)
         }
+    }
+}
+
+/// The field that edits a typeset equation's TeX.
+final class EquationEditor: NSViewController, NSPopoverDelegate, NSTextFieldDelegate {
+    private let initial: String
+    private let commit: (String) -> Void
+    private let field = NSTextField()
+    private var cancelled = false
+    weak var popover: NSPopover?
+
+    init(tex: String, commit: @escaping (String) -> Void) {
+        self.initial = tex
+        self.commit = commit
+        super.init(nibName: nil, bundle: nil)
+    }
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    override func loadView() {
+        field.stringValue = initial
+        field.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        field.placeholderString = "TeX"
+        field.delegate = self
+        field.frame = NSRect(x: 10, y: 10, width: 320, height: 22)
+        let box = NSView(frame: NSRect(x: 0, y: 0, width: 340, height: 42))
+        box.addSubview(field)
+        view = box
+    }
+
+    override func viewDidAppear() {
+        super.viewDidAppear()
+        view.window?.makeFirstResponder(field)
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        if selector == #selector(NSResponder.insertNewline(_:)) {
+            popover?.close()
+            return true
+        }
+        if selector == #selector(NSResponder.cancelOperation(_:)) {
+            cancelled = true
+            popover?.close()
+            return true
+        }
+        return false
+    }
+
+    /// Closing is committing, unless Esc said otherwise — an edit that only
+    /// survives if you remember to press Return is how names got lost in
+    /// Lanes.
+    func popoverWillClose(_ notification: Notification) {
+        guard !cancelled else { return }
+        cancelled = true            // commit once
+        commit(field.stringValue)
     }
 }
 
@@ -500,6 +726,11 @@ extension NSTextView {
         let ink = (self as? JotTextView)?.ink ?? .black
         let paper = (self as? JotTextView)?.paper ?? .white
         let selection = selectedRange()
+        // With the caret on an equation, ⌘⇧M opens it for editing.
+        if let me = self as? JotTextView, let index = me.equationIndexAtCaret() {
+            me.editEquation(at: index)
+            return
+        }
         guard selection.length > 0 else {
             insertText("$$", replacementRange: selection)
             setSelectedRange(NSRange(location: selection.location + 1, length: 0))
