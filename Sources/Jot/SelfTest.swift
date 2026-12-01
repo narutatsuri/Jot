@@ -635,6 +635,77 @@ enum SelfTest {
         try? FileManager.default.removeItem(at: Store.shared.url(for: stampID))
         Store.shared.reload()
 
+        // --- markdown nobody touched is written back exactly as it was
+        //
+        // Styling is not one-to-one with markdown, and the serialiser used to
+        // regenerate everything: `~b~` came back `~~b~~`, `[**a**](u)` as
+        // `**[a](u)**`, `#  Two` as `# Two`, and a `#\tcomment` inside a fence
+        // became a heading. The first keystroke re-saved the file that way.
+        func roundTrip(_ text: String) -> String {
+            Attributed.markdown(from: Attributed.make(from: text, ink: .black, paper: .white))
+        }
+        func visibleWS(_ s: String) -> String {
+            s.replacingOccurrences(of: "\n", with: "⏎").replacingOccurrences(of: "\t", with: "→")
+        }
+        for sample in ["a ~b~ c", "[**a**](u)", "#  Two spaces", "##\tTabbed heading",
+                       "```sh\n#\tcomment\n- not a list\n> nor a quote\n```",
+                       "x ***both*** and _u_ ~~s~~ ==h *i*== `c` $x^2$ ![p](q.png) [l](u)",
+                       "- item with **bold**\n\t- nested ~tilde~\n# Title *it*\n\nplain"] {
+            check("untouched markdown round-trips byte-identically: \(visibleWS(sample))",
+                  roundTrip(sample) == sample, "got \(visibleWS(roundTrip(sample)))")
+        }
+        check("a fenced code block is not parsed as markdown",
+              !Highlighter.styles(in: "```\n#\tcomment\n- x\n```").contains {
+                  if case .heading = $0.kind { return true }
+                  return $0.kind == .listBullet || $0.kind == .marker
+              })
+        // Typing elsewhere on the line leaves an untouched span alone.
+        let touched = Attributed.make(from: "a ~b~ c", ink: .black, paper: .white)
+        touched.append(NSAttributedString(string: "d", attributes: Attributed.attributes(style: [], ink: .black)))
+        check("typing elsewhere on a line keeps its other spans verbatim",
+              Attributed.markdown(from: touched) == "a ~b~ cd",
+              "got \(Attributed.markdown(from: touched))")
+        // An edited span is regenerated from its styling, as before.
+        let retouched = Attributed.make(from: "a ~b~ c", ink: .black, paper: .white)
+        retouched.insert(NSAttributedString(string: "x", attributes:
+            Attributed.attributes(style: .strikethrough, ink: .black)), at: 3)
+        check("an edited span is rewritten from its styling",
+              Attributed.markdown(from: retouched) == "a ~~bx~~ c",
+              "got \(Attributed.markdown(from: retouched))")
+        let releveled = Attributed.make(from: "#  Two spaces", ink: .black, paper: .white)
+        releveled.addAttributes(Attributed.attributes(style: [], heading: 2, ink: .black),
+                                range: NSRange(location: 0, length: releveled.length))
+        check("a heading whose level changed gets a fresh marker",
+              Attributed.markdown(from: releveled) == "## Two spaces",
+              "got \(Attributed.markdown(from: releveled))")
+
+        // The same through a real text view and the real Coordinator: one
+        // keystroke must change one character of the file, nothing else.
+        do {
+            let parent = MarkdownEditor(text: .constant(""), paper: .white,
+                                        handle: nil as EditorHandle?, ink: .black)
+            let coord = MarkdownEditor.Coordinator(parent)
+            let storage = NSTextStorage()
+            let layout = NSLayoutManager()
+            storage.addLayoutManager(layout)
+            let container = NSTextContainer(size: NSSize(width: 400, height: CGFloat.greatestFiniteMagnitude))
+            layout.addTextContainer(container)
+            let view = JotTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 300),
+                                   textContainer: container)
+            view.isRichText = true
+            view.delegate = coord
+            coord.view = view
+            let source = "a ~b~ c\n#  Two spaces\n[**a**](u)\n```sh\n#\tcomment\n```"
+            storage.setAttributedString(Attributed.make(from: source, ink: .black, paper: .white))
+            view.setSelectedRange(NSRange(location: ("a b c" as NSString).length, length: 0))
+            view.typingAttributes = Attributed.attributes(style: [], ink: .black)
+            view.insertText("!", replacementRange: view.selectedRange())
+            let saved = Attributed.markdown(from: view.attributedString())
+            check("the first keystroke changes only what was typed",
+                  saved == "a ~b~ c!\n#  Two spaces\n[**a**](u)\n```sh\n#\tcomment\n```",
+                  "file would hold \(visibleWS(saved))")
+        }
+
         // --- typing a heading, one keystroke at a time
         //
         // The reported bug: "# T" collapses into a heading, and then the very
@@ -914,12 +985,11 @@ enum SelfTest {
         check("a path on its own is untouched",
               styled("cd ~/Developer", .strikethrough) == nil)
         check("one tilde loses its marker on screen", shown("~gone~") == "gone")
-        // Both spellings mean the same thing, and the file gets the canonical
-        // one. Stated as a test rather than left to be discovered: `~a~` is
-        // accepted on the way in and written back as `~~a~~`.
-        check("a single tilde is written back as a double",
+        // Both spellings mean the same thing. A file says what you typed:
+        // `~a~` untouched is written back as `~a~`, not rewritten to `~~a~~`.
+        check("a single tilde is written back as typed",
               Attributed.markdown(from: Attributed.make(from: "~gone~", ink: .black,
-                                                        paper: .white)) == "~~gone~~",
+                                                        paper: .white)) == "~gone~",
               "was \(Attributed.markdown(from: Attributed.make(from: "~gone~", ink: .black, paper: .white)))")
 
         // --- snapping one note's size to another's

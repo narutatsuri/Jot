@@ -14,6 +14,23 @@ struct InlineStyle: OptionSet, Hashable {
     static let fenced = InlineStyle(rawValue: 1 << 5)
 }
 
+/// The exact markdown a run of styled text was made from.
+///
+/// Styling is not a bijection: `~b~` and `~~b~~` are the same strikethrough,
+/// `[**a**](u)` and `**[a](u)**` the same bold link. Regenerating markdown
+/// from the styling therefore rewrote text nobody had touched, and the first
+/// keystroke in a note re-saved the whole file that way. Every styled run
+/// carries the source it came from and a snapshot of what it rendered as;
+/// while the run is still exactly that, the source is written back verbatim.
+final class SourceSpan: NSObject {
+    let source: String
+    let rendered: NSAttributedString
+    init(source: String, rendered: NSAttributedString) {
+        self.source = source
+        self.rendered = rendered
+    }
+}
+
 /// An equation in the text. Carries whether KaTeX has caught up yet, so a
 /// later pass can fill in the ones still showing their source.
 final class MathAttachment: NSTextAttachment {
@@ -86,6 +103,10 @@ enum Attributed {
     static let linkKey = NSAttributedString.Key("jot.link")
     static let mathKey = NSAttributedString.Key("jot.math")
     static let imageKey = NSAttributedString.Key("jot.image")
+    /// A `SourceSpan`: the markdown an inline run was made from.
+    static let sourceKey = NSAttributedString.Key("jot.source")
+    /// A heading's own marker as typed — `#  Two spaces` keeps both spaces.
+    static let headingSourceKey = NSAttributedString.Key("jot.headingSource")
 
     /// How an image path becomes a picture. The default takes the path as it
     /// is; an app whose notes keep images somewhere of their own (Lanes keeps
@@ -159,8 +180,57 @@ enum Attributed {
         let sem = semantics(of: markdown)
         let out = NSMutableAttributedString()
 
+        // Heading markers, as typed, by the source line they open.
+        var headingMarker = [Bool](repeating: false, count: n)
+        var headingPrefixes: [(source: Int, prefix: String)] = []
+        var lineStart = 0
+        while lineStart < n {
+            let line = ns.lineRange(for: NSRange(location: lineStart, length: 0))
+            if let m = headingPrefix.firstMatch(in: markdown, range: line),
+               m.range.location == line.location,
+               (m.range.location..<NSMaxRange(m.range)).allSatisfy({ sem.isMarker[$0] }),
+               NSMaxRange(m.range) < n, sem.heading[NSMaxRange(m.range)] > 0 {
+                for k in m.range.location..<NSMaxRange(m.range) { headingMarker[k] = true }
+                headingPrefixes.append((m.range.location, ns.substring(with: m.range)))
+            }
+            lineStart = NSMaxRange(line)
+        }
+        var headingOutStarts: [(out: Int, prefix: String)] = []
+        var nextPrefix = 0
+
+        // An inline group: a maximal run of markers and styled content. Plain
+        // text, headings' own markers and fenced code (which keeps its
+        // fences) are outside every group.
+        func inGroup(_ k: Int) -> Bool {
+            if sem.isMarker[k] { return !headingMarker[k] }
+            return !sem.style[k].subtracting(.fenced).isEmpty || sem.link[k] != nil
+                || sem.math[k] != nil || sem.image[k] != nil
+        }
+        var group: (source: Int, out: Int)?
+        func closeGroup(at k: Int) {
+            guard let g = group else { return }
+            group = nil
+            let range = NSRange(location: g.out, length: out.length - g.out)
+            guard range.length > 0 else { return }
+            let span = SourceSpan(
+                source: ns.substring(with: NSRange(location: g.source, length: k - g.source)),
+                rendered: out.attributedSubstring(from: range))
+            out.addAttribute(sourceKey, value: span, range: range)
+        }
+
         var i = 0
         while i < n {
+            while nextPrefix < headingPrefixes.count, headingPrefixes[nextPrefix].source <= i {
+                if headingPrefixes[nextPrefix].source == i {
+                    headingOutStarts.append((out.length, headingPrefixes[nextPrefix].prefix))
+                }
+                nextPrefix += 1
+            }
+            if inGroup(i) {
+                if group == nil { group = (i, out.length) }
+            } else {
+                closeGroup(at: i)
+            }
             if sem.isMarker[i] { i += 1; continue }
 
             // Maths collapses to a single character carrying the TeX, so the
@@ -199,8 +269,25 @@ enum Attributed {
             out.append(piece)
             i = j
         }
+        closeGroup(at: n)
+
+        // The heading's marker as typed, on every character of its line.
+        let outNS = out.string as NSString
+        for (start, prefix) in headingOutStarts where start < out.length {
+            let line = outNS.lineRange(for: NSRange(location: start, length: 0))
+            var end = NSMaxRange(line)
+            while end > start, let c = Unicode.Scalar(outNS.character(at: end - 1)),
+                  c == "\n" || c == "\r" { end -= 1 }
+            if end > start {
+                out.addAttribute(headingSourceKey, value: prefix,
+                                 range: NSRange(location: start, length: end - start))
+            }
+        }
         return out
     }
+
+    private static let headingPrefix = try! NSRegularExpression(
+        pattern: "^#{1,6}[ \\t]+", options: [.anchorsMatchLines])
 
     /// One attachment character standing in for an equation.
     static func mathRun(_ spec: MathSpec, style: InlineStyle = [],
@@ -400,7 +487,16 @@ enum Attributed {
             if body.length > 0 {
                 let level = attributed.attribute(headingKey, at: body.location,
                                                  effectiveRange: nil) as? Int ?? 0
-                if level > 0 { out += String(repeating: "#", count: level) + " " }
+                if level > 0 {
+                    // The marker as it was typed, while it still says this level.
+                    let typed = attributed.attribute(headingSourceKey, at: body.location,
+                                                     effectiveRange: nil) as? String
+                    if let typed, typed.filter({ $0 == "#" }).count == level {
+                        out += typed
+                    } else {
+                        out += String(repeating: "#", count: level) + " "
+                    }
+                }
                 out += inlineMarkdown(attributed, in: body)
             }
             out += terminator
@@ -452,11 +548,20 @@ enum Attributed {
             while open.count > keep { out += open.removeLast().marker }
         }
 
+        // Runs still exactly as they were made go back out as they came in.
+        let verbatim = untouchedSpans(attributed, in: range)
+
         while i < end {
+            if let span = verbatim[i] {
+                closeDown(to: 0)
+                out += span.source
+                i += span.rendered.length
+                continue
+            }
             let runStyle = style(i)
             let runLink = link(i)
             var j = i
-            while j < end, style(j) == runStyle, link(j) == runLink { j += 1 }
+            while j < end, style(j) == runStyle, link(j) == runLink, verbatim[j] == nil { j += 1 }
 
             // Keep the open markers this run is still inside; close the rest,
             // innermost first, so they nest properly.
@@ -492,5 +597,65 @@ enum Attributed {
         }
         closeDown(to: 0)
         return out
+    }
+
+    /// The source spans in `range` that can be written back verbatim, keyed
+    /// by where each starts. A span qualifies while its characters are exactly
+    /// the ones it was made as — same text, same styling, none added or taken
+    /// away — and it does not butt against a styled character that is being
+    /// regenerated, whose markers would run into its own.
+    private static func untouchedSpans(_ attributed: NSAttributedString,
+                                       in range: NSRange) -> [Int: SourceSpan] {
+        var spans: [Int: (SourceSpan, NSRange)] = [:]
+        var p = range.location
+        while p < NSMaxRange(range) {
+            var r = NSRange()
+            let value = attributed.attribute(sourceKey, at: p, longestEffectiveRange: &r, in: range)
+            if let span = value as? SourceSpan, r.location == p, matches(span, attributed, r) {
+                spans[p] = (span, r)
+            }
+            p = max(NSMaxRange(r), p + 1)
+        }
+        func styled(_ k: Int) -> Bool {
+            let st = InlineStyle(rawValue: attributed.attribute(styleKey, at: k, effectiveRange: nil) as? Int ?? 0)
+            return !st.subtracting(.fenced).isEmpty
+                || attributed.attribute(linkKey, at: k, effectiveRange: nil) != nil
+                || attributed.attribute(mathKey, at: k, effectiveRange: nil) != nil
+                || attributed.attribute(imageKey, at: k, effectiveRange: nil) != nil
+        }
+        var changed = true
+        while changed {
+            changed = false
+            var covered = Set<Int>()
+            for (_, (_, r)) in spans { for k in r.location..<NSMaxRange(r) { covered.insert(k) } }
+            for (start, (_, r)) in spans {
+                let before = r.location - 1, after = NSMaxRange(r)
+                let touches = (before >= range.location && !covered.contains(before) && styled(before))
+                    || (after < NSMaxRange(range) && !covered.contains(after) && styled(after))
+                if touches { spans[start] = nil; changed = true; break }
+            }
+        }
+        return spans.mapValues { $0.0 }
+    }
+
+    /// Is `range` still exactly what `span` rendered as?
+    private static func matches(_ span: SourceSpan, _ a: NSAttributedString, _ range: NSRange) -> Bool {
+        let b = span.rendered
+        guard range.length == b.length,
+              (a.string as NSString).substring(with: range) == b.string else { return false }
+        for k in 0..<b.length {
+            let i = range.location + k
+            if (a.attribute(styleKey, at: i, effectiveRange: nil) as? Int ?? 0)
+                != (b.attribute(styleKey, at: k, effectiveRange: nil) as? Int ?? 0) { return false }
+            if (a.attribute(headingKey, at: i, effectiveRange: nil) as? Int ?? 0)
+                != (b.attribute(headingKey, at: k, effectiveRange: nil) as? Int ?? 0) { return false }
+            if (a.attribute(linkKey, at: i, effectiveRange: nil) as? String)
+                != (b.attribute(linkKey, at: k, effectiveRange: nil) as? String) { return false }
+            if (a.attribute(mathKey, at: i, effectiveRange: nil) as? MathSpec)
+                != (b.attribute(mathKey, at: k, effectiveRange: nil) as? MathSpec) { return false }
+            if (a.attribute(imageKey, at: i, effectiveRange: nil) as? ImageSpec)
+                != (b.attribute(imageKey, at: k, effectiveRange: nil) as? ImageSpec) { return false }
+        }
+        return true
     }
 }

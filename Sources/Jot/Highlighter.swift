@@ -161,6 +161,7 @@ enum Highlighter {
         let full = NSRange(location: 0, length: ns.length)
         var verbatim: [Style] = []
         var claimed: [NSRange] = []
+        var fences: [NSRange] = []
         var rest: [Style] = []
 
         for (regex, role, build) in patterns {
@@ -171,8 +172,13 @@ enum Highlighter {
                     // A $ inside a code fence is the fence's business.
                     guard !overlaps(match.range, claimed) else { continue }
                     claimed.append(match.range)
+                    if built.contains(where: { $0.kind == .codeBlock }) { fences.append(match.range) }
                     verbatim.append(contentsOf: built)
                 case .structural:
+                    // A fenced block is code, not markdown: `#\tcomment` in a
+                    // shell snippet is a comment, not a heading, and taking
+                    // its `#` out would rewrite the code on the next save.
+                    guard !overlaps(match.range, fences) else { continue }
                     rest.append(contentsOf: built)
                 case .inline:
                     // Containing a verbatim span is fine; straddling one is not.
