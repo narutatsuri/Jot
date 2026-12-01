@@ -59,6 +59,10 @@ struct Sticky: Identifiable, Equatable {
     var isOpen: Bool = true
     var createdAt: Date = Date()
     var updatedAt: Date = Date()
+    /// Frontmatter lines Jot does not own (`title:`, `tags:` and their list
+    /// items, anything another tool put there), kept verbatim and in order so
+    /// saving a note never drops them.
+    var extraFront: [String] = []
 
     /// A sticky with nothing in it is not worth keeping — the store deletes
     /// these rather than leaving empty files around after a scratch buffer.
@@ -125,6 +129,7 @@ extension Sticky {
         if important { out += "important: true\n" }
         out += "created: \(Self.iso.string(from: createdAt))\n"
         out += "updated: \(Self.iso.string(from: updatedAt))\n"
+        for line in extraFront { out += line + "\n" }
         out += "---\n\n"
         out += text.hasSuffix("\n") ? text : text + "\n"
         return out
@@ -137,17 +142,46 @@ extension Sticky {
         var front: [String: String] = [:]
         var body = raw
 
-        if raw.hasPrefix("---") {
-            let lines = raw.components(separatedBy: "\n")
-            if let close = lines.dropFirst().firstIndex(of: "---") {
-                for line in lines[1..<close] {
-                    guard let colon = line.firstIndex(of: ":") else { continue }
-                    let key = String(line[line.startIndex..<colon])
-                        .trimmingCharacters(in: .whitespaces)
-                    let value = String(line[line.index(after: colon)...])
-                        .trimmingCharacters(in: .whitespaces)
-                    if !key.isEmpty { front[key] = value }
+        // Only a header Jot can read is a header. A plain .md that opens with
+        // a `---` rule and has another one further down used to have every
+        // line between them taken for frontmatter — and dropped on the next
+        // save. So: the first line must be exactly `---`, every line up to the
+        // closing `---` must be `key: value` (or a YAML continuation of an
+        // unknown key), and at least one key must be one of Jot's own.
+        // Anything else is body text, kept whole.
+        let lines = raw.components(separatedBy: "\n")
+        if lines.first?.trimmingCharacters(in: CharacterSet(charactersIn: "\r")) == "---",
+           let close = lines.dropFirst().firstIndex(where: {
+               $0.trimmingCharacters(in: CharacterSet(charactersIn: "\r")) == "---" }) {
+            var parsed: [String: String] = [:]
+            var extra: [String] = []
+            var valid = true, ownsOne = false, lastWasExtra = false
+            for rawLine in lines[1..<close] {
+                let line = rawLine.hasSuffix("\r") ? String(rawLine.dropLast()) : rawLine
+                if line.trimmingCharacters(in: .whitespaces).isEmpty {
+                    extra.append(line); lastWasExtra = true; continue
                 }
+                if let m = Self.keyLine.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
+                   let k = Range(m.range(at: 1), in: line), let v = Range(m.range(at: 2), in: line) {
+                    let key = String(line[k])
+                    if Self.ownKeys.contains(key) {
+                        parsed[key] = String(line[v]).trimmingCharacters(in: .whitespaces)
+                        ownsOne = true; lastWasExtra = false
+                    } else {
+                        extra.append(line); lastWasExtra = true
+                    }
+                } else if lastWasExtra, line.first == " " || line.first == "\t" || line.hasPrefix("- ") {
+                    extra.append(line)
+                } else {
+                    valid = false; break
+                }
+            }
+            if valid && ownsOne {
+                front = parsed
+                // Jot writes no blank lines in its header; trailing ones from a
+                // hand edit are not worth growing on every save.
+                while extra.last?.trimmingCharacters(in: .whitespaces).isEmpty == true { extra.removeLast() }
+                self.extraFront = extra
                 body = lines[(close + 1)...].joined(separator: "\n")
             }
         }
@@ -165,6 +199,12 @@ extension Sticky {
         self.updatedAt = front["updated"].flatMap(Self.iso.date(from:)) ?? self.createdAt
         self.frame = Self.parseFrame(front["frame"])
     }
+
+    /// The fields Jot itself writes.
+    static let ownKeys: Set<String> = ["id", "colour", "frame", "floats", "open",
+                                       "rendered", "important", "created", "updated"]
+    private static let keyLine = try! NSRegularExpression(
+        pattern: #"^([A-Za-z_][A-Za-z0-9_-]*)[ \t]*:(.*)$"#)
 
     static func parseFrame(_ s: String?) -> CGRect? {
         guard let parts = s?.split(separator: ","), parts.count == 4 else { return nil }

@@ -102,6 +102,30 @@ enum SelfTest {
         check("its text is intact", bare?.text == "just some text\nover two lines")
         check("it gets the default colour", bare?.colour == .yellow)
 
+        // --- a plain file that opens with a rule is not frontmatter
+        //
+        // `---` … `---` with prose between used to be parsed as a header and
+        // the prose dropped on the next save.
+        let ruled = "---\nan intro line\nNote: with a colon\n---\n\nthe body"
+        let ruledNote = Sticky(markdown: ruled, id: "ruled")
+        check("a leading --- rule with prose after it is body, not frontmatter",
+              ruledNote?.text == ruled,
+              "got \(ruledNote?.text.debugDescription ?? "nil")")
+        check("and it survives a save and a reload",
+              ruledNote.flatMap { Sticky(markdown: $0.markdown, id: "ruled") }?.text == ruled)
+        // --- unknown frontmatter keys are kept
+        let foreign = "---\nid: keep-keys\ntitle: Reading list\ntags:\n  - papers\n  - todo\ncolour: green\n---\n\nbody"
+        let foreignNote = Sticky(markdown: foreign, id: "x")
+        let resaved = foreignNote?.markdown ?? ""
+        check("unknown frontmatter keys survive a save",
+              resaved.contains("title: Reading list\ntags:\n  - papers\n  - todo\n"),
+              resaved.replacingOccurrences(of: "\n", with: "⏎"))
+        check("while Jot's own keys still parse",
+              foreignNote?.id == "keep-keys" && foreignNote?.colour == .green
+                && foreignNote?.text == "body")
+        check("and they round-trip again unchanged",
+              Sticky(markdown: resaved, id: "x")?.markdown == resaved)
+
         // --- titles, which are all the menu has to go on
         func title(_ text: String) -> String {
             var s = Sticky(id: "x"); s.text = text; return s.title
