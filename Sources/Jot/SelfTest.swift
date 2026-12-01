@@ -251,6 +251,44 @@ enum SelfTest {
         }
         Store.shared.reload()
 
+        // --- a reload (`jot --new` from a terminal) must not drop open notes
+        //
+        // reload() used to rebuild the store from the folder alone. A new,
+        // still-empty note has no file (blank notes are never written), and a
+        // note typed into in the last 0.6 s had its words only in memory; both
+        // fell out, and the window then silently stopped saving.
+        let emptyOpen = Store.shared.create()
+        Store.shared.flush(emptyOpen.id)          // what newSticky() does
+        check("a new empty note has no file yet",
+              !FileManager.default.fileExists(atPath: Store.shared.url(for: emptyOpen.id).path))
+        let wasShowing = Store.shared.isShowing
+        Store.shared.isShowing = { $0 == emptyOpen.id }
+        Store.shared.reload()
+        check("a reload keeps a new empty note that has a window",
+              Store.shared.sticky(emptyOpen.id) != nil,
+              "otherwise the window's later keystrokes are never saved")
+
+        let typed = Store.shared.create(text: "first words")
+        Store.shared.flush(typed.id)
+        var typing = Store.shared.sticky(typed.id) ?? typed
+        typing.text = "first words and more"
+        Store.shared.save(typing, debounce: 30)    // still inside the debounce
+        Store.shared.reload()
+        check("a reload keeps words still waiting to be written",
+              Store.shared.sticky(typed.id)?.text == "first words and more",
+              "store holds \(Store.shared.sticky(typed.id)?.text.debugDescription ?? "nothing")")
+        Store.shared.flush(typed.id)
+        let typedOnDisk = (try? String(contentsOf: Store.shared.url(for: typed.id), encoding: .utf8)) ?? ""
+        check("and they still reach the file", typedOnDisk.contains("first words and more"))
+
+        let unsaved = Store.shared.create(text: "never flushed")
+        Store.shared.reload()
+        check("a reload keeps a note made but not yet written",
+              Store.shared.sticky(unsaved.id)?.text == "never flushed")
+        Store.shared.isShowing = wasShowing
+        for id in [emptyOpen.id, typed.id, unsaved.id] { Store.shared.delete(id) }
+        Store.shared.reload()
+
         // --- the parser, which is invisible in a screenshot and exact here
         func kinds(_ text: String) -> [Highlighter.Kind] {
             Highlighter.styles(in: text).map(\.kind)

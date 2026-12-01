@@ -52,6 +52,9 @@ final class StickyWindow: NSWindowController, NSWindowDelegate {
 
     static func forget(_ id: String) { open[id] = nil }
 
+    /// Has a window, shown or merely ordered out.
+    static func isOpen(_ id: String) -> Bool { open[id] != nil }
+
     /// Repaints every open sticky's chrome when the theme changes. The contents
     /// are SwiftUI's problem; the window frame is this one's.
     static func applyTheme() {

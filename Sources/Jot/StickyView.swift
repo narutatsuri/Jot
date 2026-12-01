@@ -217,7 +217,10 @@ struct StickyView: View {
     }
 
     private func persist() {
-        guard loaded, var s = Store.shared.sticky(id) else { return }
+        guard loaded else { return }
+        // Never a silent no-op: if the store has lost this note, the window
+        // puts it back rather than letting every later keystroke go nowhere.
+        var s = Store.shared.sticky(id) ?? Sticky(id: id)
         s.text = text
         s.colour = colour
         s.rendered = rendered

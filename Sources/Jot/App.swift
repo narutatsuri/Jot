@@ -7,6 +7,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hotKeys: [HotKey] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        Store.shared.isShowing = { StickyWindow.isOpen($0) }
         Store.shared.bootstrap()
         installStatusItem()
         MainMenu.install(target: self)

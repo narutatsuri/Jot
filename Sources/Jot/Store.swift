@@ -43,6 +43,13 @@ final class Store {
 
     private(set) var stickies: [String: Sticky] = [:]
     private var saveWork: [String: DispatchWorkItem] = [:]
+    /// Notes changed in memory and not yet written. A reload never replaces
+    /// or drops one of these: the words exist nowhere else.
+    private(set) var dirty: Set<String> = []
+    /// Whether a note has a window on screen. Installed by the app; a reload
+    /// never drops a note that is open, even one with no file yet (a new,
+    /// still-empty note is never written — the blank-note rule bins it).
+    var isShowing: (String) -> Bool = { _ in false }
 
     private init() {}
 
@@ -80,8 +87,15 @@ final class Store {
         Self.root.appendingPathComponent("\(id).md")
     }
 
+    /// Re-reads the folder — after `jot --new` from a terminal, say.
+    ///
+    /// A merge, not a replacement. This used to start from an empty
+    /// dictionary, so a note that was open but had no file (new and still
+    /// empty) or whose last keystrokes were still inside the write debounce
+    /// vanished from memory, and its window then silently stopped saving:
+    /// every later keystroke looked up a note the store no longer had.
     func reload() {
-        stickies = [:]
+        var next: [String: Sticky] = [:]
         let files = (try? FileManager.default.contentsOfDirectory(
             at: Self.root, includingPropertiesForKeys: nil)) ?? []
         for file in files where file.pathExtension == "md" {
@@ -89,8 +103,15 @@ final class Store {
                   let sticky = Sticky(markdown: raw,
                                       id: file.deletingPathExtension().lastPathComponent)
             else { continue }
-            stickies[sticky.id] = sticky
+            next[sticky.id] = sticky
         }
+        // Unsaved text outranks the file; it is written (or not) by flush.
+        for id in dirty { if let mine = stickies[id] { next[id] = mine } }
+        // And an open window keeps its note even when there is no file.
+        for (id, mine) in stickies where next[id] == nil && isShowing(id) {
+            next[id] = mine
+        }
+        stickies = next
     }
 
     /// Newest first — the sticky you just made should be at the top of the list.
@@ -115,13 +136,17 @@ final class Store {
         // The note you wrote last stopped being the one at the top, which is
         // the only reason to sort by time at all.
         if stickies[s.id]?.text != s.text { s.updatedAt = Date() }
+        // Saving what is already there is not a change.
+        guard stickies[s.id] != s || dirty.contains(s.id) else { return }
         stickies[s.id] = s
+        dirty.insert(s.id)
 
-        saveWork[s.id]?.cancel()
+        let id = s.id
+        saveWork[id]?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            MainActor.assumeIsolated { self?.writeNow(s) }
+            MainActor.assumeIsolated { self?.flush(id) }
         }
-        saveWork[s.id] = work
+        saveWork[id] = work
         DispatchQueue.main.asyncAfter(deadline: .now() + debounce, execute: work)
     }
 
@@ -130,8 +155,9 @@ final class Store {
     func flush(_ id: String) {
         saveWork[id]?.cancel()
         saveWork[id] = nil
-        guard let s = stickies[id] else { return }
+        guard dirty.contains(id), let s = stickies[id] else { return }
         writeNow(s)
+        dirty.remove(id)
     }
 
     func flushAll() {
@@ -166,6 +192,8 @@ final class Store {
     func create(colour: StickyColour = .yellow, text: String = "") -> Sticky {
         let s = Sticky(id: Sticky.newID(), text: text, colour: colour)
         stickies[s.id] = s
+        // Not on disk yet: until it is written, it exists only here.
+        dirty.insert(s.id)
         return s
     }
 
@@ -181,5 +209,6 @@ final class Store {
         saveWork[id] = nil
         bin(id)
         stickies[id] = nil
+        dirty.remove(id)
     }
 }
