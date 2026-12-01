@@ -54,6 +54,17 @@ final class Store {
     /// its filename, so a note renamed in Finder lives at a path that is not
     /// `<id>.md` — and must be saved back there, not forked into a new file.
     private var paths: [String: URL] = [:]
+    /// What each note's file held when Jot last read or wrote it. A file that
+    /// no longer matches was changed by something else — vim, a sync client —
+    /// and is never overwritten blind.
+    private var known: [String: String] = [:]
+    /// Posted when notes were replaced from disk (reload, or a conflict kept
+    /// the file's version). The object is the `[String]` of their ids, so an
+    /// open window can show what the file now says.
+    static let changedOnDisk = Notification.Name("jot.store.changedOnDisk")
+    /// Called with the id of a conflict copy: Jot's version of a note whose
+    /// file was edited elsewhere at the same time.
+    var onConflict: (String) -> Void = { _ in }
 
     private init() {}
 
@@ -101,6 +112,7 @@ final class Store {
     func reload() {
         var next: [String: Sticky] = [:]
         var nextPaths: [String: URL] = [:]
+        var nextKnown: [String: String] = [:]
         var stamps: [String: Date] = [:]
         let files = (try? FileManager.default.contentsOfDirectory(
             at: Self.root, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
@@ -124,18 +136,32 @@ final class Store {
             }
             next[sticky.id] = sticky
             nextPaths[sticky.id] = file
+            nextKnown[sticky.id] = raw
             stamps[sticky.id] = mtime
         }
         // Notes kept below without a file keep the path they already had.
         for (id, url) in paths where nextPaths[id] == nil { nextPaths[id] = url }
         // Unsaved text outranks the file; it is written (or not) by flush.
-        for id in dirty { if let mine = stickies[id] { next[id] = mine } }
+        // Its baseline stays what Jot last saw, so a file changed meanwhile is
+        // still recognised as changed when the write comes.
+        for id in dirty {
+            guard let mine = stickies[id] else { continue }
+            next[id] = mine
+            nextKnown[id] = known[id]
+        }
         // And an open window keeps its note even when there is no file.
         for (id, mine) in stickies where next[id] == nil && isShowing(id) {
             next[id] = mine
         }
+        let replaced = next.compactMap { id, s in
+            !dirty.contains(id) && stickies[id] != nil && stickies[id] != s ? id : nil
+        }
         stickies = next
         paths = nextPaths.filter { next[$0.key] != nil }
+        known = nextKnown.filter { next[$0.key] != nil }
+        if !replaced.isEmpty {
+            NotificationCenter.default.post(name: Self.changedOnDisk, object: replaced)
+        }
     }
 
     /// Newest first — the sticky you just made should be at the top of the list.
@@ -184,8 +210,10 @@ final class Store {
         dirty.remove(id)
     }
 
+    /// Only notes with unsaved changes: a note Jot has not touched is never
+    /// rewritten, so quitting cannot undo an edit made elsewhere.
     func flushAll() {
-        for id in stickies.keys { flush(id) }
+        for id in Array(dirty) { flush(id) }
     }
 
     private func writeNow(_ sticky: Sticky) {
@@ -196,13 +224,68 @@ final class Store {
         // a stale store, an editor that had not loaded yet — destroyed the file
         // with no way back. It cost a real note. Deletion has exactly one
         // meaning here now, and it is recoverable.
-        if sticky.isBlank && !sticky.important {
-            bin(sticky.id)
+        let target = url(for: sticky.id)
+        // Never over a file that changed since Jot last read or wrote it.
+        // Quitting used to write every note from memory, so an edit made in
+        // vim while Jot ran was silently reverted.
+        if let onDisk = try? String(contentsOf: target, encoding: .utf8), onDisk != known[sticky.id] {
+            resolveConflict(sticky, disk: onDisk, at: target)
             return
         }
-        let target = url(for: sticky.id)
-        try? sticky.markdown.write(to: target, atomically: true, encoding: .utf8)
+        if sticky.isBlank && !sticky.important {
+            bin(sticky.id)
+            known[sticky.id] = nil
+            return
+        }
+        let markdown = sticky.markdown
+        try? markdown.write(to: target, atomically: true, encoding: .utf8)
         paths[sticky.id] = target
+        known[sticky.id] = markdown
+    }
+
+    /// The file changed outside Jot and Jot has unsaved changes too.
+    ///
+    /// If Jot's words are the ones it last read (only the colour, the window
+    /// or the like changed here), the file's words win and Jot's settings are
+    /// laid over them. If both sides changed the words, the file keeps its
+    /// version and Jot's goes to a new note beside it — a conflict copy — so
+    /// neither edit is lost and nothing is overwritten.
+    private func resolveConflict(_ mine: Sticky, disk: String, at target: URL) {
+        guard var theirs = Sticky(markdown: disk, id: mine.id) else { return }
+        theirs.id = mine.id
+        let baseText = known[mine.id].flatMap { Sticky(markdown: $0, id: mine.id) }?.text
+        if mine.text == baseText || mine.isBlank || mine.text == theirs.text {
+            var merged = theirs
+            merged.colour = mine.colour
+            merged.frame = mine.frame
+            merged.floats = mine.floats
+            merged.rendered = mine.rendered
+            merged.important = mine.important
+            merged.isOpen = mine.isOpen
+            if merged != theirs {
+                let markdown = merged.markdown
+                try? markdown.write(to: target, atomically: true, encoding: .utf8)
+                known[mine.id] = markdown
+            } else {
+                known[mine.id] = disk
+            }
+            stickies[mine.id] = merged
+        } else {
+            var copy = mine
+            copy.id = Sticky.newID()
+            copy.extraFront = []
+            let copyURL = Self.root.appendingPathComponent("\(copy.id).md")
+            let markdown = copy.markdown
+            try? markdown.write(to: copyURL, atomically: true, encoding: .utf8)
+            stickies[copy.id] = copy
+            paths[copy.id] = copyURL
+            known[copy.id] = markdown
+            stickies[mine.id] = theirs
+            known[mine.id] = disk
+            onConflict(copy.id)
+        }
+        paths[mine.id] = target
+        NotificationCenter.default.post(name: Self.changedOnDisk, object: [mine.id])
     }
 
     /// Moves a note's file into `.trash`, keeping whatever is already there.
@@ -237,5 +320,6 @@ final class Store {
         stickies[id] = nil
         dirty.remove(id)
         paths[id] = nil
+        known[id] = nil
     }
 }

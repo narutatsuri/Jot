@@ -328,6 +328,67 @@ enum SelfTest {
         try? fm.removeItem(at: renamed)
         Store.shared.reload()
 
+        // --- quitting must not undo an edit made in another editor
+        //
+        // flushAll() wrote every note from memory, unconditionally, so a note
+        // edited in vim while Jot ran was reverted on quit.
+        func outside(_ id: String, _ text: String, colour: String = "yellow") {
+            try? "---\nid: \(id)\ncolour: \(colour)\n---\n\n\(text)\n"
+                .write(to: Store.shared.url(for: id), atomically: true, encoding: .utf8)
+        }
+        func disk(_ id: String) -> String {
+            (try? String(contentsOf: Store.shared.url(for: id), encoding: .utf8)) ?? ""
+        }
+        let vimmed = Store.shared.create(text: "written by Jot")
+        Store.shared.flush(vimmed.id)
+        outside(vimmed.id, "rewritten in vim")
+        Store.shared.flushAll()                      // what quitting does
+        check("quitting leaves a note Jot did not touch alone",
+              disk(vimmed.id).contains("rewritten in vim"),
+              "file now holds \(disk(vimmed.id).replacingOccurrences(of: "\n", with: "⏎"))")
+
+        // Both sides changed the words: the file keeps its version and Jot's
+        // goes to a conflict copy beside it.
+        let clash = Store.shared.create(text: "the original")
+        Store.shared.flush(clash.id)
+        var clashEdit = Store.shared.sticky(clash.id) ?? clash
+        clashEdit.text = "typed in Jot"
+        Store.shared.save(clashEdit, debounce: 30)
+        outside(clash.id, "typed in vim")
+        let before = Set(Store.shared.stickies.keys)
+        Store.shared.flushAll()
+        let copies = Set(Store.shared.stickies.keys).subtracting(before)
+        check("a file changed on disk is not overwritten by Jot's unsaved edit",
+              disk(clash.id).contains("typed in vim") && !disk(clash.id).contains("typed in Jot"))
+        check("Jot's edit is kept as a conflict copy",
+              copies.count == 1 && copies.first.map { disk($0).contains("typed in Jot") } == true,
+              "\(copies.count) new note(s)")
+        check("and the note itself now shows the file's words",
+              Store.shared.sticky(clash.id)?.text == "typed in vim")
+
+        // Only a setting changed in Jot: the file's words stay, the setting lands.
+        let recoloured = Store.shared.create(text: "same words")
+        Store.shared.flush(recoloured.id)
+        var tint = Store.shared.sticky(recoloured.id) ?? recoloured
+        tint.colour = .blue
+        Store.shared.save(tint, debounce: 30)
+        outside(recoloured.id, "new words from vim")
+        Store.shared.flushAll()
+        check("a settings-only change merges over an outside edit instead of reverting it",
+              disk(recoloured.id).contains("new words from vim")
+              && disk(recoloured.id).contains("colour: blue"))
+
+        // A reload (as on activation) shows an outside edit to an untouched note.
+        outside(vimmed.id, "edited again outside")
+        Store.shared.reload()
+        check("reload picks up an outside edit to a note with no unsaved changes",
+              Store.shared.sticky(vimmed.id)?.text == "edited again outside")
+        for id in [vimmed.id, clash.id, recoloured.id] + Array(copies) {
+            try? FileManager.default.removeItem(at: Store.shared.url(for: id))
+            Store.shared.delete(id)
+        }
+        Store.shared.reload()
+
         // --- the parser, which is invisible in a screenshot and exact here
         func kinds(_ text: String) -> [Highlighter.Kind] {
             Highlighter.styles(in: text).map(\.kind)

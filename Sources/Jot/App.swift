@@ -8,6 +8,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Store.shared.isShowing = { StickyWindow.isOpen($0) }
+        // Jot's version of a note edited elsewhere at the same time is kept
+        // as a note of its own; put it on screen beside the original.
+        Store.shared.onConflict = { id in
+            guard !StickyWindow.isQuitting else { return }
+            DispatchQueue.main.async { StickyWindow.show(id, activate: false) }
+        }
         Store.shared.bootstrap()
         installStatusItem()
         MainMenu.install(target: self)
@@ -41,6 +47,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         installHotKeys()
+
+        // Coming back to Jot after editing a note in another editor shows the
+        // edit, rather than leaving the window on what it read at launch.
+        // Notes with unsaved changes are left alone by reload().
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { Store.shared.reload() }
+        }
 
         // A note made from the terminal should appear, not wait for a relaunch.
         DistributedNotificationCenter.default().addObserver(

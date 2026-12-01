@@ -61,6 +61,11 @@ struct StickyView: View {
         .ignoresSafeArea()
         .onAppear(perform: load)
         .onChange(of: text) { _, _ in persist() }
+        // The file changed under the note (an edit in vim, a conflict that
+        // kept the file's version): show what the file says now.
+        .onReceive(NotificationCenter.default.publisher(for: Store.changedOnDisk)) { note in
+            if (note.object as? [String])?.contains(id) == true { load() }
+        }
         .onReceive(NotificationCenter.default.publisher(for: Theme.changed)) { _ in
             appearance = Theme.current
         }
