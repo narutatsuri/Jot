@@ -50,6 +50,10 @@ final class Store {
     /// never drops a note that is open, even one with no file yet (a new,
     /// still-empty note is never written — the blank-note rule bins it).
     var isShowing: (String) -> Bool = { _ in false }
+    /// The file each note was read from. A note's id is its frontmatter, not
+    /// its filename, so a note renamed in Finder lives at a path that is not
+    /// `<id>.md` — and must be saved back there, not forked into a new file.
+    private var paths: [String: URL] = [:]
 
     private init() {}
 
@@ -84,7 +88,7 @@ final class Store {
     }
 
     func url(for id: String) -> URL {
-        Self.root.appendingPathComponent("\(id).md")
+        paths[id] ?? Self.root.appendingPathComponent("\(id).md")
     }
 
     /// Re-reads the folder — after `jot --new` from a terminal, say.
@@ -96,15 +100,34 @@ final class Store {
     /// every later keystroke looked up a note the store no longer had.
     func reload() {
         var next: [String: Sticky] = [:]
+        var nextPaths: [String: URL] = [:]
+        var stamps: [String: Date] = [:]
         let files = (try? FileManager.default.contentsOfDirectory(
-            at: Self.root, includingPropertiesForKeys: nil)) ?? []
-        for file in files where file.pathExtension == "md" {
+            at: Self.root, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        // Sorted, so the outcome never depends on directory order.
+        for file in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
+        where file.pathExtension == "md" {
             guard let raw = try? String(contentsOf: file, encoding: .utf8),
                   let sticky = Sticky(markdown: raw,
                                       id: file.deletingPathExtension().lastPathComponent)
             else { continue }
+            let mtime = (try? file.resourceValues(forKeys: [.contentModificationDateKey])
+                .contentModificationDate) ?? .distantPast
+            // Two files claiming one id (a copy made in Finder, or a rename
+            // from before saves went back to the file they came from): the
+            // newest wins; on a tie, the one named after the id. Nothing is
+            // deleted — the other file stays on disk, untouched.
+            if let held = stamps[sticky.id] {
+                let heldIsCanonical = nextPaths[sticky.id]?.lastPathComponent == "\(sticky.id).md"
+                let isCanonical = file.lastPathComponent == "\(sticky.id).md"
+                guard mtime > held || (mtime == held && isCanonical && !heldIsCanonical) else { continue }
+            }
             next[sticky.id] = sticky
+            nextPaths[sticky.id] = file
+            stamps[sticky.id] = mtime
         }
+        // Notes kept below without a file keep the path they already had.
+        for (id, url) in paths where nextPaths[id] == nil { nextPaths[id] = url }
         // Unsaved text outranks the file; it is written (or not) by flush.
         for id in dirty { if let mine = stickies[id] { next[id] = mine } }
         // And an open window keeps its note even when there is no file.
@@ -112,6 +135,7 @@ final class Store {
             next[id] = mine
         }
         stickies = next
+        paths = nextPaths.filter { next[$0.key] != nil }
     }
 
     /// Newest first — the sticky you just made should be at the top of the list.
@@ -176,7 +200,9 @@ final class Store {
             bin(sticky.id)
             return
         }
-        try? sticky.markdown.write(to: url(for: sticky.id), atomically: true, encoding: .utf8)
+        let target = url(for: sticky.id)
+        try? sticky.markdown.write(to: target, atomically: true, encoding: .utf8)
+        paths[sticky.id] = target
     }
 
     /// Moves a note's file into `.trash`, keeping whatever is already there.
@@ -210,5 +236,6 @@ final class Store {
         bin(id)
         stickies[id] = nil
         dirty.remove(id)
+        paths[id] = nil
     }
 }

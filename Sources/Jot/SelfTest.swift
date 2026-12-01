@@ -289,6 +289,45 @@ enum SelfTest {
         for id in [emptyOpen.id, typed.id, unsaved.id] { Store.shared.delete(id) }
         Store.shared.reload()
 
+        // --- the file a note came from is the file it goes back to
+        //
+        // The id comes from frontmatter, but saves went to `<id>.md`: a note
+        // renamed in Finder forked into two files with one id, and which of
+        // them loaded depended on directory order.
+        let twinID = "selftest-twin-" + Sticky.newID()
+        let canonical = Store.root.appendingPathComponent("\(twinID).md")
+        let renamed = Store.root.appendingPathComponent("renamed in finder.md")
+        let fm = FileManager.default
+        try? "---\nid: \(twinID)\n---\n\nstale copy\n".write(to: canonical, atomically: true, encoding: .utf8)
+        try? "---\nid: \(twinID)\n---\n\nfresh copy\n".write(to: renamed, atomically: true, encoding: .utf8)
+        try? fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -3600)], ofItemAtPath: canonical.path)
+        try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: renamed.path)
+        Store.shared.reload()
+        check("two files with one id: the newest wins",
+              Store.shared.sticky(twinID)?.text == "fresh copy",
+              "loaded \(Store.shared.sticky(twinID)?.text.debugDescription ?? "nothing")")
+        if var twin = Store.shared.sticky(twinID) {
+            twin.text = "edited in Jot"
+            Store.shared.save(twin, debounce: 0)
+            Store.shared.flush(twinID)
+        }
+        let renamedNow = (try? String(contentsOf: renamed, encoding: .utf8)) ?? ""
+        let canonicalNow = (try? String(contentsOf: canonical, encoding: .utf8)) ?? ""
+        check("a note saves back to the file it was loaded from",
+              renamedNow.contains("edited in Jot") && canonicalNow.contains("stale copy"),
+              "renamed: \(renamedNow.contains("edited in Jot")), <id>.md untouched: \(canonicalNow.contains("stale copy"))")
+        check("and the other file is never deleted", fm.fileExists(atPath: canonical.path))
+        // The other way round: the canonical name is newer, so it wins.
+        try? fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -7200)], ofItemAtPath: renamed.path)
+        try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: canonical.path)
+        Store.shared.reload()
+        check("the choice follows modification time, not directory order",
+              Store.shared.sticky(twinID)?.text == "stale copy"
+              && Store.shared.url(for: twinID).lastPathComponent == canonical.lastPathComponent)
+        try? fm.removeItem(at: canonical)
+        try? fm.removeItem(at: renamed)
+        Store.shared.reload()
+
         // --- the parser, which is invisible in a screenshot and exact here
         func kinds(_ text: String) -> [Highlighter.Kind] {
             Highlighter.styles(in: text).map(\.kind)
