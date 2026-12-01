@@ -310,6 +310,14 @@ enum Main {
             MainActor.assumeIsolated { CLI.list() }
         }
 
+        // The in-app key test makes and deletes notes; keep it out of the real
+        // folder the same way --selftest is.
+        if ProcessInfo.processInfo.environment["JOT_KEYTEST"] == "1", getenv("JOT_ROOT") == nil {
+            let sandbox = NSTemporaryDirectory() + "jot-keytest-\(getpid())"
+            try? FileManager.default.createDirectory(atPath: sandbox, withIntermediateDirectories: true)
+            setenv("JOT_ROOT", sandbox, 1)
+        }
+
         let app = NSApplication.shared
         let d = MainActor.assumeIsolated { AppDelegate() }
         delegate = d

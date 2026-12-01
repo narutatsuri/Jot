@@ -9,6 +9,16 @@ import WebKit
 enum SelfTest {
     @MainActor
     static func run() -> Never {
+        // Every probe runs in a private temp folder, never the real notes:
+        // JOT_ROOT is set before Store is first touched, which is what fixes
+        // `Store.root`.
+        let sandbox = NSTemporaryDirectory() + "jot-selftest-\(getpid())"
+        try? FileManager.default.removeItem(atPath: sandbox)
+        try? FileManager.default.createDirectory(atPath: sandbox, withIntermediateDirectories: true)
+        setenv("JOT_ROOT", sandbox, 1)
+        atexit { if let raw = getenv("JOT_ROOT") {
+            try? FileManager.default.removeItem(atPath: String(cString: raw)) } }
+        Store.shared.bootstrap()
         func rgbText(_ colour: NSColor) -> String {
             let c = colour.usingColorSpace(.sRGB) ?? colour
             return "rgb(\(Int((c.redComponent * 255).rounded())), "
@@ -25,6 +35,11 @@ enum SelfTest {
             print("\(ok ? "PASS" : "FAIL")  \(label)\(detail.isEmpty ? "" : " — \(detail)")")
             if !ok { fails += 1 }
         }
+
+        check("the selftest's store is a temp folder, not the real notes",
+              Store.root.standardizedFileURL.path
+                == URL(fileURLWithPath: sandbox).standardizedFileURL.path,
+              "root is \(Store.root.path)")
 
         // --- round-trip
         var s = Sticky(id: "20260806-101500-abcd")

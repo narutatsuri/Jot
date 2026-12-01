@@ -16,8 +16,22 @@ import Foundation
 final class Store {
     static let shared = Store()
 
-    static let root = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Application Support/Jot")
+    /// `JOT_ROOT` points the whole store somewhere else — set by the selftest
+    /// (via setenv, before this is first touched) so its probes never write
+    /// into the real notes folder. `getenv`, not ProcessInfo: the selftest sets
+    /// it at runtime and ProcessInfo's snapshot cannot be trusted to see that.
+    nonisolated static let root: URL = {
+        if let raw = getenv("JOT_ROOT"), raw.pointee != 0 {
+            return URL(fileURLWithPath: String(cString: raw))
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Jot")
+    }()
+    /// True when the store has been pointed away from the real folder.
+    nonisolated static var isOverridden: Bool {
+        if let raw = getenv("JOT_ROOT"), raw.pointee != 0 { return true }
+        return false
+    }
 
     /// Where the notes used to live.
     private static let legacyRoot = FileManager.default.homeDirectoryForCurrentUser
@@ -25,7 +39,7 @@ final class Store {
     /// Deleted stickies land here rather than vanishing. Deletion has to be one
     /// keystroke for a scratch buffer to be worth using, and one keystroke is
     /// also how you lose something you meant to keep.
-    static let trash = root.appendingPathComponent(".trash")
+    nonisolated static var trash: URL { root.appendingPathComponent(".trash") }
 
     private(set) var stickies: [String: Sticky] = [:]
     private var saveWork: [String: DispatchWorkItem] = [:]
@@ -45,6 +59,8 @@ final class Store {
     /// outcome than either place on its own. Only ever done when the new
     /// location does not exist, so it cannot overwrite anything.
     private static func migrateFromHome() {
+        // Never with an overridden root: a test must not move real notes.
+        guard !isOverridden else { return }
         let manager = FileManager.default
         guard manager.fileExists(atPath: legacyRoot.path),
               !manager.fileExists(atPath: root.path) else { return }
